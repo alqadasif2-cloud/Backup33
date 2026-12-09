@@ -15,7 +15,10 @@ import androidx.work.*
 import kotlinx.coroutines.withTimeout
 import java.util.concurrent.TimeUnit
 
+internal const val SHOW_WATCH_NOTIFICATION = false
+
 internal fun ensureWatchChannel(c: Context) {
+    if (!SHOW_WATCH_NOTIFICATION) return
     if (Build.VERSION.SDK_INT >= 26) {
         val nm = c.getSystemService(NotificationManager::class.java) ?: return
         if (nm.getNotificationChannel("watch") == null) {
@@ -40,7 +43,12 @@ internal fun buildWatchForegroundInfo(c: Context): ForegroundInfo {
 
 internal fun tryStartWatcherService(c: Context) {
     try {
-        ContextCompat.startForegroundService(c, Intent(c, WatcherService::class.java))
+        val intent = Intent(c, WatcherService::class.java)
+        if (SHOW_WATCH_NOTIFICATION) {
+            ContextCompat.startForegroundService(c, intent)
+        } else {
+            c.startService(intent)
+        }
     } catch (_: Exception) {
     }
 }
@@ -88,17 +96,19 @@ object Scheduler {
     private val net = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
 
     fun now(c: Context) {
-        val req = OneTimeWorkRequestBuilder<SyncWorker>()
+        val builder = OneTimeWorkRequestBuilder<SyncWorker>()
             .setConstraints(net)
-            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
-            .build()
-        WorkManager.getInstance(c).enqueueUniqueWork("sync_now", ExistingWorkPolicy.REPLACE, req)
+        if (SHOW_WATCH_NOTIFICATION) {
+            builder.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+        }
+        WorkManager.getInstance(c).enqueueUniqueWork("sync_now", ExistingWorkPolicy.REPLACE, builder.build())
     }
 
     fun watchContent(c: Context, replace: Boolean = false) {
         val constraints = Constraints.Builder()
             .addContentUriTrigger(Uri.parse("content://sms"), true)
+            .addContentUriTrigger(Uri.parse("content://mms"), true)
             .addContentUriTrigger(Uri.parse("content://mms-sms/"), true)
             .addContentUriTrigger(CallLog.Calls.CONTENT_URI, true)
             .addContentUriTrigger(ContactsContract.Contacts.CONTENT_URI, true)

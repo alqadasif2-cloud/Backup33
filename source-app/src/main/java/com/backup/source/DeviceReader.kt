@@ -19,6 +19,14 @@ val SECTIONS = listOf(SMS, CALLS, CONTACTS)
 /** line = السطر كما سيُكتب في ملف TXT:  التاريخ | النوع | الرقم | ... */
 class Item(val id: String, val sortKey: Long, val date: Long, val line: String)
 
+data class MessagesDelta(
+    val items: List<Item>,
+    val maxSmsId: Long,
+    val maxSmsDate: Long,
+    val maxMmsId: Long,
+    val maxMmsDate: Long
+)
+
 object DeviceReader {
     fun stamp(ms: Long): String = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(ms))
     private fun clean(x: String) = x.replace("\r", " ").replace("\n", " ").replace(" | ", " / ").trim()
@@ -34,8 +42,119 @@ object DeviceReader {
 
     /** after: لا يقرأ إلا السجلات ذات المعرّف الأكبر (للرسائل والمكالمات). */
     fun read(c: Context, s: String, after: Long): List<Item> = try {
-        when (s) { SMS -> sms(c, after); CALLS -> calls(c, after); else -> contacts(c) }
+        when (s) {
+            SMS -> readMessages(c, after, Long.MAX_VALUE, 0L, Long.MAX_VALUE).items
+            CALLS -> calls(c, after)
+            else -> contacts(c)
+        }
     } catch (e: SecurityException) { emptyList() }
+
+    fun readMessages(
+        c: Context,
+        afterSmsId: Long,
+        afterSmsDate: Long,
+        afterMmsId: Long,
+        afterMmsDate: Long
+    ): MessagesDelta {
+        if (!hasPerm(c, SMS)) {
+            return MessagesDelta(emptyList(), afterSmsId, afterSmsDate, afterMmsId, afterMmsDate)
+        }
+        val out = ArrayList<Item>()
+        val contactCache = HashMap<String, String>()
+        val threadCache = HashMap<Long, String>()
+        val fallbackMap = lazy { buildFallbackContactsMap(c) }
+        val canonicalMap = lazy { loadCanonicalAddresses(c) }
+        val convRecipientMap = lazy { loadConversationRecipients(c) }
+
+        var maxSmsId = afterSmsId
+        var maxSmsDate = afterSmsDate
+        var maxMmsId = afterMmsId
+        var maxMmsDate = afterMmsDate
+
+        try {
+            val smsSel = if (afterSmsDate == Long.MAX_VALUE) {
+                "_id > ? AND type IN (1, 2, 5)"
+            } else {
+                "(_id > ? OR date > ?) AND type IN (1, 2, 5)"
+            }
+            val smsArgs = if (afterSmsDate == Long.MAX_VALUE) {
+                arrayOf(afterSmsId.toString())
+            } else {
+                arrayOf(afterSmsId.toString(), afterSmsDate.toString())
+            }
+
+            c.contentResolver.query(
+                Uri.parse("content://sms"),
+                arrayOf("_id", "address", "body", "date", "type", "thread_id"),
+                smsSel,
+                smsArgs,
+                "_id ASC"
+            )?.use { q ->
+                while (q.moveToNext()) {
+                    val id = q.getLong(0)
+                    var addr = clean(q.getString(1) ?: "")
+                    val body = clean(q.getString(2) ?: "")
+                    val date = q.getLong(3)
+                    val kind = if (q.getInt(4) == 1) "واردة" else "مرسلة"
+                    val threadId = q.getLong(5)
+                    if (addr.isEmpty() && threadId > 0L) {
+                        addr = resolveThreadAddress(c, threadId, threadCache, canonicalMap, convRecipientMap)
+                    }
+                    val contactName = lookupContactName(c, addr, contactCache, fallbackMap)
+                    out.add(Item(id.toString(), id, date, "${stamp(date)} | $kind | $addr | $contactName | $body"))
+                    if (id > maxSmsId) maxSmsId = id
+                    if (date > maxSmsDate) maxSmsDate = date
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        try {
+            val afterMmsDateSec = if (afterMmsDate == Long.MAX_VALUE) Long.MAX_VALUE else afterMmsDate / 1000L
+            val mmsSel = if (afterMmsDateSec == Long.MAX_VALUE) {
+                "_id > ? AND msg_box IN (1, 2, 5)"
+            } else {
+                "(_id > ? OR date > ?) AND msg_box IN (1, 2, 5)"
+            }
+            val mmsArgs = if (afterMmsDateSec == Long.MAX_VALUE) {
+                arrayOf(afterMmsId.toString())
+            } else {
+                arrayOf(afterMmsId.toString(), afterMmsDateSec.toString())
+            }
+
+            c.contentResolver.query(
+                Uri.parse("content://mms"),
+                arrayOf("_id", "date", "msg_box", "thread_id"),
+                mmsSel,
+                mmsArgs,
+                "_id ASC"
+            )?.use { q ->
+                while (q.moveToNext()) {
+                    val mmsId = q.getLong(0)
+                    val rawDate = q.getLong(1)
+                    val dateMs = if (rawDate in 1L..9_999_999_999L) rawDate * 1000L else rawDate
+                    val msgBox = q.getInt(2)
+                    val threadId = q.getLong(3)
+                    val kind = if (msgBox == 1) "واردة" else "مرسلة"
+
+                    var addr = readMmsAddress(c, mmsId, msgBox)
+                    if (addr.isEmpty() && threadId > 0L) {
+                        addr = resolveThreadAddress(c, threadId, threadCache, canonicalMap, convRecipientMap)
+                    }
+                    val body = readMmsBody(c, mmsId)
+                    if (body.isEmpty() && addr.isEmpty()) continue
+
+                    val contactName = lookupContactName(c, addr, contactCache, fallbackMap)
+                    out.add(Item("mms_$mmsId", mmsId, dateMs, "${stamp(dateMs)} | $kind | $addr | $contactName | $body"))
+                    if (mmsId > maxMmsId) maxMmsId = mmsId
+                    if (dateMs > maxMmsDate) maxMmsDate = dateMs
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        return MessagesDelta(out, maxSmsId, maxSmsDate, maxMmsId, maxMmsDate)
+    }
 
     private fun normalizeDigits(raw: String): String = raw.filter { it.isDigit() }
 
@@ -52,12 +171,12 @@ object DeviceReader {
                     val name = clean(q.getString(0) ?: "")
                     val num = clean(q.getString(1) ?: "")
                     if (name.isEmpty() || num.isEmpty()) continue
+                    map.putIfAbsent(num.lowercase(Locale.US), name)
                     val digits = normalizeDigits(num)
                     if (digits.isNotEmpty()) {
                         map.putIfAbsent(digits, name)
-                        if (digits.length >= 9) {
-                            map.putIfAbsent(digits.takeLast(9), name)
-                        }
+                        if (digits.length >= 9) map.putIfAbsent(digits.takeLast(9), name)
+                        if (digits.length >= 8) map.putIfAbsent(digits.takeLast(8), name)
                     }
                 }
             }
@@ -99,12 +218,16 @@ object DeviceReader {
             }
 
             if (resolved.isEmpty()) {
-                val digits = normalizeDigits(raw)
-                if (digits.isNotEmpty()) {
-                    val map = fallbackMap.value
-                    resolved = map[digits]
-                        ?: (if (digits.length >= 9) map[digits.takeLast(9)] else null)
-                        ?: ""
+                val map = fallbackMap.value
+                resolved = map[raw.lowercase(Locale.US)] ?: ""
+                if (resolved.isEmpty()) {
+                    val digits = normalizeDigits(raw)
+                    if (digits.isNotEmpty()) {
+                        resolved = map[digits]
+                            ?: (if (digits.length >= 9) map[digits.takeLast(9)] else null)
+                            ?: (if (digits.length >= 8) map[digits.takeLast(8)] else null)
+                            ?: ""
+                    }
                 }
             }
         }
@@ -113,70 +236,191 @@ object DeviceReader {
         return resolved
     }
 
-    private fun resolveThreadAddress(c: Context, threadId: Long, threadCache: MutableMap<Long, String>): String {
-        if (threadId <= 0L) return ""
-        threadCache[threadId]?.let { return it }
-        var addr = ""
+    private fun loadCanonicalAddresses(c: Context): Map<String, String> {
+        val map = HashMap<String, String>()
         try {
             c.contentResolver.query(
-                Uri.parse("content://mms-sms/conversations?simple=true"),
-                arrayOf("recipient_ids"),
-                "_id = ?",
-                arrayOf(threadId.toString()),
+                Uri.parse("content://mms-sms/canonical-addresses"),
+                null,
+                null,
+                null,
                 null
             )?.use { q ->
-                if (q.moveToFirst()) {
-                    val recIds = (q.getString(0) ?: "").trim().split(" ").firstOrNull { it.isNotBlank() }
-                    if (!recIds.isNullOrBlank()) {
-                        c.contentResolver.query(
-                            Uri.parse("content://mms-sms/canonical-addresses"),
-                            arrayOf("address"),
-                            "_id = ?",
-                            arrayOf(recIds),
-                            null
-                        )?.use { cq ->
-                            if (cq.moveToFirst()) {
-                                addr = clean(cq.getString(0) ?: "")
-                            }
+                val idIdx = q.getColumnIndex("_id")
+                val addrIdx = q.getColumnIndex("address")
+                if (idIdx >= 0 && addrIdx >= 0) {
+                    while (q.moveToNext()) {
+                        val id = q.getString(idIdx)?.trim() ?: continue
+                        val addr = clean(q.getString(addrIdx) ?: "")
+                        if (addr.isNotEmpty() && addr != "insert-address-token") {
+                            map[id] = addr
                         }
                     }
                 }
             }
         } catch (_: Exception) {
-            addr = ""
         }
-        threadCache[threadId] = addr
-        return addr
+        return map
     }
 
-    private fun sms(c: Context, after: Long): List<Item> {
-        val out = ArrayList<Item>()
-        val contactCache = HashMap<String, String>()
-        val threadCache = HashMap<Long, String>()
-        val fallbackMap = lazy { buildFallbackContactsMap(c) }
-
-        c.contentResolver.query(
-            Uri.parse("content://sms"),
-            arrayOf("_id", "address", "body", "date", "type", "thread_id"),
-            "_id > ?",
-            arrayOf(after.toString()),
-            "_id ASC"
-        )?.use { q ->
-            while (q.moveToNext()) {
-                val id = q.getLong(0)
-                var addr = clean(q.getString(1) ?: "")
-                val body = clean(q.getString(2) ?: "")
-                val date = q.getLong(3)
-                val kind = if (q.getInt(4) == 1) "واردة" else "مرسلة"
-                val threadId = q.getLong(5)
-                if (addr.isEmpty() && threadId > 0L) {
-                    addr = resolveThreadAddress(c, threadId, threadCache)
+    private fun loadConversationRecipients(c: Context): Map<Long, List<String>> {
+        val map = HashMap<Long, List<String>>()
+        try {
+            c.contentResolver.query(
+                Uri.parse("content://mms-sms/conversations?simple=true"),
+                null,
+                null,
+                null,
+                null
+            )?.use { q ->
+                val idIdx = q.getColumnIndex("_id")
+                val recIdx = q.getColumnIndex("recipient_ids")
+                if (idIdx >= 0 && recIdx >= 0) {
+                    while (q.moveToNext()) {
+                        val tid = q.getLong(idIdx)
+                        val recIds = (q.getString(recIdx) ?: "").trim().split(" ").filter { it.isNotBlank() }
+                        if (tid > 0L && recIds.isNotEmpty()) {
+                            map[tid] = recIds
+                        }
+                    }
                 }
-                val contactName = lookupContactName(c, addr, contactCache, fallbackMap)
-                out.add(Item(id.toString(), id, date, "${stamp(date)} | $kind | $addr | $contactName | $body"))
+            }
+        } catch (_: Exception) {
+        }
+        return map
+    }
+
+    private fun readMmsAddress(c: Context, mmsId: Long, msgBox: Int): String {
+        var fallback = ""
+        val preferredType = if (msgBox == 1) 137 else 151
+        try {
+            c.contentResolver.query(
+                Uri.parse("content://mms/$mmsId/addr"),
+                arrayOf("address", "type"),
+                null,
+                null,
+                null
+            )?.use { q ->
+                while (q.moveToNext()) {
+                    val addr = clean(q.getString(0) ?: "")
+                    val type = q.getInt(1)
+                    if (addr.isEmpty() || addr.equals("insert-address-token", ignoreCase = true)) continue
+                    if (type == preferredType) return addr
+                    if (fallback.isEmpty()) fallback = addr
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return fallback
+    }
+
+    private fun readMmsBody(c: Context, mmsId: Long): String {
+        val textParts = ArrayList<String>()
+        var hasMedia = false
+        try {
+            c.contentResolver.query(
+                Uri.parse("content://mms/part"),
+                arrayOf("_id", "ct", "text", "_data"),
+                "mid = ?",
+                arrayOf(mmsId.toString()),
+                null
+            )?.use { q ->
+                while (q.moveToNext()) {
+                    val partId = q.getLong(0)
+                    val ct = (q.getString(1) ?: "").lowercase(Locale.US)
+                    if (ct == "application/smil") continue
+                    if (ct == "text/plain") {
+                        var text = q.getString(2)
+                        if (text.isNullOrBlank() && !q.getString(3).isNullOrBlank()) {
+                            try {
+                                c.contentResolver.openInputStream(Uri.parse("content://mms/part/$partId"))?.use { ins ->
+                                    text = ins.bufferedReader(Charsets.UTF_8).readText()
+                                }
+                            } catch (_: Exception) {
+                            }
+                        }
+                        val cleaned = clean(text ?: "")
+                        if (cleaned.isNotEmpty()) textParts.add(cleaned)
+                    } else if (ct.startsWith("image/") || ct.startsWith("video/") || ct.startsWith("audio/")) {
+                        hasMedia = true
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (textParts.isNotEmpty()) return clean(textParts.joinToString(" "))
+        return if (hasMedia) "[رسالة وسائط]" else ""
+    }
+
+    private fun resolveThreadAddress(
+        c: Context,
+        threadId: Long,
+        threadCache: MutableMap<Long, String>,
+        canonicalMap: Lazy<Map<String, String>>,
+        convRecipientMap: Lazy<Map<Long, List<String>>>
+    ): String {
+        if (threadId <= 0L) return ""
+        threadCache[threadId]?.let { return it }
+        var addr = ""
+
+        // 1) Look up another SMS in the same thread_id that already has an address
+        try {
+            c.contentResolver.query(
+                Uri.parse("content://sms"),
+                arrayOf("address"),
+                "thread_id = ? AND address IS NOT NULL AND address != ''",
+                arrayOf(threadId.toString()),
+                "_id DESC"
+            )?.use { q ->
+                while (q.moveToNext()) {
+                    val candidate = clean(q.getString(0) ?: "")
+                    if (candidate.isNotEmpty()) {
+                        addr = candidate
+                        break
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        // 2) Look up canonical address via conversations?simple=true (no selection/projection restrictions)
+        if (addr.isEmpty()) {
+            val recIds = convRecipientMap.value[threadId].orEmpty()
+            if (recIds.isNotEmpty()) {
+                val cMap = canonicalMap.value
+                val resolvedList = recIds.mapNotNull { cMap[it]?.takeIf { a -> a.isNotBlank() } }
+                if (resolvedList.isNotEmpty()) {
+                    addr = clean(resolvedList.joinToString("، "))
+                }
             }
         }
-        return out
+
+        // 3) Fallback to MMS in the same thread_id
+        if (addr.isEmpty()) {
+            try {
+                c.contentResolver.query(
+                    Uri.parse("content://mms"),
+                    arrayOf("_id", "msg_box"),
+                    "thread_id = ?",
+                    arrayOf(threadId.toString()),
+                    "_id DESC"
+                )?.use { q ->
+                    while (q.moveToNext()) {
+                        val mid = q.getLong(0)
+                        val box = q.getInt(1)
+                        val candidate = readMmsAddress(c, mid, box)
+                        if (candidate.isNotEmpty()) {
+                            addr = candidate
+                            break
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        threadCache[threadId] = addr
+        return addr
     }
 
     private fun timeOnly(ms: Long): String = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(ms))

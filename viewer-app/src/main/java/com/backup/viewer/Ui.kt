@@ -51,11 +51,12 @@ object Parser {
                     val name = p[0].trim()
                     val num = p[1].trim()
                     if (name.isNotEmpty() && num.isNotEmpty()) {
-                        map.putIfAbsent(num, name)
+                        map.putIfAbsent(num.lowercase(Locale.US), name)
                         val d = digitsOnly(num)
                         if (d.isNotEmpty()) {
                             map.putIfAbsent(d, name)
                             if (d.length >= 9) map.putIfAbsent(d.takeLast(9), name)
+                            if (d.length >= 8) map.putIfAbsent(d.takeLast(8), name)
                         }
                     }
                 }
@@ -67,10 +68,13 @@ object Parser {
     private fun resolveContactName(map: Map<String, String>, addr: String): String {
         val cleanAddr = addr.trim()
         if (cleanAddr.isEmpty()) return ""
-        map[cleanAddr]?.let { return it }
+        map[cleanAddr.lowercase(Locale.US)]?.let { return it }
         val d = digitsOnly(cleanAddr)
         if (d.isEmpty()) return ""
-        return map[d] ?: (if (d.length >= 9) map[d.takeLast(9)] else null) ?: ""
+        return map[d]
+            ?: (if (d.length >= 9) map[d.takeLast(9)] else null)
+            ?: (if (d.length >= 8) map[d.takeLast(8)] else null)
+            ?: ""
     }
 
     fun load(ctx: android.content.Context, s: String): List<Rec> {

@@ -140,7 +140,7 @@ export const SourcePhone: React.FC<SourcePhoneProps> = ({
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0">
                     <h4 className="font-display text-xl font-bold text-slate-900" dir="ltr">
-                      backup
+                      1
                     </h4>
                     <p className="mt-0.5 text-xs text-slate-500">
                       اسم المستخدم: <span className="font-semibold text-slate-800" dir="ltr">{username}</span>

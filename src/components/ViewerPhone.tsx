@@ -61,13 +61,18 @@ export const ViewerPhone: React.FC<ViewerPhoneProps> = ({
       const name = r.a.trim();
       const num = r.b.trim();
       if (!name || !num) continue;
-      if (!map.has(num)) map.set(num, name);
+      const lower = num.toLowerCase();
+      if (!map.has(lower)) map.set(lower, name);
       const digits = num.replace(/\D/g, '');
       if (digits) {
         if (!map.has(digits)) map.set(digits, name);
         if (digits.length >= 9) {
-          const tail = digits.slice(-9);
-          if (!map.has(tail)) map.set(tail, name);
+          const tail9 = digits.slice(-9);
+          if (!map.has(tail9)) map.set(tail9, name);
+        }
+        if (digits.length >= 8) {
+          const tail8 = digits.slice(-8);
+          if (!map.has(tail8)) map.set(tail8, name);
         }
       }
     }
@@ -79,11 +84,16 @@ export const ViewerPhone: React.FC<ViewerPhoneProps> = ({
     if (direct) return direct;
     const addr = r.a.trim();
     if (!addr) return '';
-    const exact = contactNameMap.get(addr);
+    const exact = contactNameMap.get(addr.toLowerCase());
     if (exact) return exact;
     const digits = addr.replace(/\D/g, '');
     if (!digits) return '';
-    return contactNameMap.get(digits) || (digits.length >= 9 ? contactNameMap.get(digits.slice(-9)) || '' : '');
+    return (
+      contactNameMap.get(digits) ||
+      (digits.length >= 9 ? contactNameMap.get(digits.slice(-9)) : '') ||
+      (digits.length >= 8 ? contactNameMap.get(digits.slice(-8)) : '') ||
+      ''
+    );
   };
 
   const filteredRecords = useMemo(() => {

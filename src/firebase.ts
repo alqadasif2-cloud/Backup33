@@ -388,7 +388,7 @@ export function subscribeBackupUpdates(
   const q = query(
     collection(db, 'users', uid, 'updates'),
     where('uid', '==', uid),
-    limit(100)
+    limit(1000)
   );
   return onSnapshot(
     q,

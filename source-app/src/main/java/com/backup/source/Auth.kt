@@ -119,7 +119,7 @@ fun LoginScreen(ctx: Context, onSuccess: () -> Unit) {
             .padding(24.dp),
         verticalArrangement = Arrangement.Center
     ) {
-        Text("backup", fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Color(0xFF0F172A))
+        Text("1", fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Color(0xFF0F172A))
         Spacer(Modifier.height(6.dp))
         Text("سجّل الدخول بحساب المستخدم وكلمة المرور للربط المباشر مع التطبيق 2", fontSize = 13.sp, color = Color(0xFF475569))
         Spacer(Modifier.height(20.dp))

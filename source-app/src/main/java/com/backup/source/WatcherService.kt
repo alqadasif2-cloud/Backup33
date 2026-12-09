@@ -2,6 +2,7 @@ package com.backup.source
 
 import android.app.AlarmManager
 import android.app.Notification
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
@@ -33,6 +34,7 @@ class WatcherService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val h = Handler(Looper.getMainLooper())
     private val trigger = Runnable { captureAndSyncNow() }
+    private val followUpTrigger = Runnable { captureAndSyncNow() }
 
     private val obs = object : ContentObserver(h) {
         override fun onChange(selfChange: Boolean) {
@@ -41,7 +43,9 @@ class WatcherService : Service() {
 
         override fun onChange(selfChange: Boolean, uri: Uri?) {
             h.removeCallbacks(trigger)
+            h.removeCallbacks(followUpTrigger)
             h.postDelayed(trigger, 700L)
+            h.postDelayed(followUpTrigger, 3500L)
         }
     }
 
@@ -62,21 +66,26 @@ class WatcherService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        ensureWatchChannel(this)
-        val n: Notification = NotificationCompat.Builder(this, "watch")
-            .setContentTitle("النسخ الاحتياطي يعمل")
-            .setContentText("مراقبة الرسائل والمكالمات وجهات الاتصال")
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setOngoing(true)
-            .build()
-        val type = when {
-            Build.VERSION.SDK_INT >= 34 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            Build.VERSION.SDK_INT >= 29 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MANIFEST
-            else -> 0
+        if (SHOW_WATCH_NOTIFICATION) {
+            ensureWatchChannel(this)
+            val n: Notification = NotificationCompat.Builder(this, "watch")
+                .setContentTitle("النسخ الاحتياطي يعمل")
+                .setContentText("مراقبة الرسائل والمكالمات وجهات الاتصال")
+                .setSmallIcon(android.R.drawable.stat_notify_sync)
+                .setOngoing(true)
+                .build()
+            val type = when {
+                Build.VERSION.SDK_INT >= 34 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                Build.VERSION.SDK_INT >= 29 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MANIFEST
+                else -> 0
+            }
+            ServiceCompat.startForeground(this, 1, n, type)
+        } else {
+            (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.cancel(1)
         }
-        ServiceCompat.startForeground(this, 1, n, type)
 
         reg(Uri.parse("content://sms"), SMS)
+        reg(Uri.parse("content://mms"), SMS)
         reg(Uri.parse("content://mms-sms/"), SMS)
         reg(CallLog.Calls.CONTENT_URI, CALLS)
         reg(ContactsContract.Contacts.CONTENT_URI, CONTACTS)
@@ -169,6 +178,7 @@ class WatcherService : Service() {
 
     override fun onDestroy() {
         h.removeCallbacks(trigger)
+        h.removeCallbacks(followUpTrigger)
         unregisterNetworkWatcher()
         try {
             contentResolver.unregisterContentObserver(obs)

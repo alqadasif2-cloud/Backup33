@@ -117,7 +117,9 @@ fun Home(username: String, onLogout: () -> Unit) {
             Manifest.permission.READ_CALL_LOG,
             Manifest.permission.READ_CONTACTS
         )
-        if (Build.VERSION.SDK_INT >= 33) list.add(Manifest.permission.POST_NOTIFICATIONS)
+        if (SHOW_WATCH_NOTIFICATION && Build.VERSION.SDK_INT >= 33) {
+            list.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
         launcher.launch(list.toTypedArray())
         startAll(ctx)
     }

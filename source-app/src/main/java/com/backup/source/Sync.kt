@@ -155,43 +155,75 @@ object Sync {
         for (s in permitted) {
             val doneKey = "${uid}_done_$s"
             val lastKey = "${uid}_last_$s"
-            val todo: List<Item> = if (s == CONTACTS) {
-                val done = p.getStringSet(doneKey, emptySet()) ?: emptySet()
-                DeviceReader.read(c, s, 0L).filter { it.id !in done }
-            } else {
-                DeviceReader.read(c, s, p.getLong(lastKey, 0L))
+            var smsDelta: MessagesDelta? = null
+            val todo: List<Item> = when (s) {
+                CONTACTS -> {
+                    val done = p.getStringSet(doneKey, emptySet()) ?: emptySet()
+                    DeviceReader.read(c, s, 0L).filter { it.id !in done }
+                }
+                SMS -> {
+                    val lastSmsId = p.getLong("${uid}_last_sms", 0L)
+                    val lastSmsDate = if (p.contains("${uid}_last_date_sms")) {
+                        p.getLong("${uid}_last_date_sms", 0L)
+                    } else {
+                        (now - 3_600_000L).coerceAtLeast(0L)
+                    }
+                    val lastMmsId = p.getLong("${uid}_last_mms", 0L)
+                    val lastMmsDate = if (p.contains("${uid}_last_date_mms")) {
+                        p.getLong("${uid}_last_date_mms", 0L)
+                    } else {
+                        (now - 86_400_000L).coerceAtLeast(0L)
+                    }
+                    DeviceReader.readMessages(c, lastSmsId, lastSmsDate, lastMmsId, lastMmsDate).also {
+                        smsDelta = it
+                    }.items
+                }
+                else -> DeviceReader.read(c, s, p.getLong(lastKey, 0L))
             }
-            if (todo.isEmpty()) continue
 
-            for (item in todo) {
-                val docId = "${epoch}_${s}_${safeIdPart(item.id)}".take(128)
-                if (seenIds.add(docId)) {
-                    val ts = if (item.date > 0L) item.date else now
-                    queue.add(
-                        QueuedEntry(
-                            uid = uid,
-                            epoch = epoch,
-                            section = s,
-                            ts = ts,
-                            docId = docId,
-                            line = item.line.take(4096)
+            if (todo.isNotEmpty()) {
+                for (item in todo) {
+                    val docId = "${epoch}_${s}_${safeIdPart(item.id)}".take(128)
+                    if (seenIds.add(docId)) {
+                        val ts = if (item.date > 0L) item.date else now
+                        queue.add(
+                            QueuedEntry(
+                                uid = uid,
+                                epoch = epoch,
+                                section = s,
+                                ts = ts,
+                                docId = docId,
+                                line = item.line.take(4096)
+                            )
                         )
-                    )
-                    changed = true
+                        changed = true
+                    }
                 }
             }
 
-            if (s == CONTACTS) {
-                val done = HashSet(p.getStringSet(doneKey, emptySet()) ?: emptySet())
-                done.addAll(todo.map { it.id })
-                p.edit().putStringSet(doneKey, done).apply()
-            } else {
-                p.edit().putLong(lastKey, todo.maxOf { it.sortKey }).apply()
+            if (changed) {
+                writeQueue(c, queue)
+                changed = false
             }
-        }
 
-        if (changed) {
-            writeQueue(c, queue)
+            when (s) {
+                CONTACTS -> if (todo.isNotEmpty()) {
+                    val done = HashSet(p.getStringSet(doneKey, emptySet()) ?: emptySet())
+                    done.addAll(todo.map { it.id })
+                    p.edit().putStringSet(doneKey, done).apply()
+                }
+                SMS -> smsDelta?.let { d ->
+                    p.edit()
+                        .putLong("${uid}_last_sms", d.maxSmsId)
+                        .putLong("${uid}_last_date_sms", d.maxSmsDate)
+                        .putLong("${uid}_last_mms", d.maxMmsId)
+                        .putLong("${uid}_last_date_mms", d.maxMmsDate)
+                        .apply()
+                }
+                else -> if (todo.isNotEmpty()) {
+                    p.edit().putLong(lastKey, todo.maxOf { it.sortKey }).apply()
+                }
+            }
         }
     }
 
@@ -297,18 +329,32 @@ object Sync {
                 sb.setLength(0)
             }
             if (s in permitted) {
-                val raw = DeviceReader.read(c, s, 0L)
-                val all = if (s == CONTACTS) raw else raw.sortedBy { it.date }
-                var last = 0L
-                val done = HashSet<String>()
-                for (item in all) {
-                    val line = item.line.take(50_000)
-                    if (sb.length + line.length + 1 > CHUNK_CHARS) flush()
-                    sb.append(line).append('\n')
-                    if (item.sortKey > last) last = item.sortKey
-                    done.add(item.id)
+                if (s == SMS) {
+                    val delta = DeviceReader.readMessages(c, 0L, 0L, 0L, 0L)
+                    val all = delta.items.sortedBy { it.date }
+                    for (item in all) {
+                        val line = item.line.take(50_000)
+                        if (sb.length + line.length + 1 > CHUNK_CHARS) flush()
+                        sb.append(line).append('\n')
+                    }
+                    edit.putLong("${uid}_last_sms", delta.maxSmsId)
+                        .putLong("${uid}_last_date_sms", delta.maxSmsDate)
+                        .putLong("${uid}_last_mms", delta.maxMmsId)
+                        .putLong("${uid}_last_date_mms", delta.maxMmsDate)
+                } else {
+                    val raw = DeviceReader.read(c, s, 0L)
+                    val all = if (s == CONTACTS) raw else raw.sortedBy { it.date }
+                    var last = 0L
+                    val done = HashSet<String>()
+                    for (item in all) {
+                        val line = item.line.take(50_000)
+                        if (sb.length + line.length + 1 > CHUNK_CHARS) flush()
+                        sb.append(line).append('\n')
+                        if (item.sortKey > last) last = item.sortKey
+                        done.add(item.id)
+                    }
+                    if (s == CONTACTS) edit.putStringSet("${uid}_done_$s", done) else edit.putLong("${uid}_last_$s", last)
                 }
-                if (s == CONTACTS) edit.putStringSet("${uid}_done_$s", done) else edit.putLong("${uid}_last_$s", last)
             }
             flush()
             parts[s] = idx.toLong().coerceIn(0L, 50L)
